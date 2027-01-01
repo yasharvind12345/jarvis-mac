@@ -439,7 +439,8 @@ def _fake_capture(monkeypatch):
 def test_voice_file_with_whisper_local_runs_offline(offline, whisper, tmp_path, monkeypatch, capsys):
     """Done check 1: networking to anything but loopback blocked, `freefall run
     --voice-file` with the local speech-to-text spec transcribes a `say` WAV."""
-    wav = say_wav("Open a new tab", tmp_path / "request.wav")
+    # A named voice: the default one can be a voice that is not downloaded, and `say` then writes silence.
+    wav = say_wav("Open a new tab", tmp_path / "request.wav", "Samantha")
     whisper.text = "Open a new tab."
     script = tmp_path / "script.txt"
     script.write_text('press cmd+t\ndone "opened a new tab"\n')
