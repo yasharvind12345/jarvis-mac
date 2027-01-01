@@ -24,6 +24,14 @@ updates:
     groups:
       python:
         patterns: ["*"]
+    # Held on purpose; the reasons are next to the pins in pyproject.toml.
+    ignore:
+      - dependency-name: mcp
+        update-types: ["version-update:semver-major"]
+      - dependency-name: onnxruntime
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: mpmath
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: cargo
     directory: /clients

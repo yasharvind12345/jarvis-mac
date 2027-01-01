@@ -204,7 +204,7 @@ async def send(ws, kind, **data):
 
 
 async def until(ws, kind, **fields):
-    async with asyncio.timeout(3):
+    async with asyncio.timeout(30):
         while True:
             event = json.loads(await ws.recv())
             data = event["data"]

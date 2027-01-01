@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
-from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
+from websockets.exceptions import ConnectionClosed
 
 from .dispatch import DryRunOnly
 from .session import Session
@@ -154,29 +154,6 @@ async def _start_windows_control(hub, path):
     return _WindowsControl(server, path)
 
 
-class _ProbeFilter(logging.Filter):
-    """Drop websockets' "opening handshake failed" traceback when the peer was
-    only checking the port: the macOS app connects and closes to see whether a
-    brain is listening, and plain HTTP clients send `Connection: close`. Any
-    other handshake failure keeps its traceback."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.getMessage() != "opening handshake failed" or not record.exc_info:
-            return True
-        exc = record.exc_info[1]
-        probe = isinstance(exc, InvalidUpgrade) or (
-            isinstance(exc, InvalidMessage) and isinstance(exc.__cause__, EOFError)
-        )
-        return not probe
-
-
-def ws_logger() -> logging.Logger:
-    log = logging.getLogger("freefall.server.ws")
-    if not any(isinstance(f, _ProbeFilter) for f in log.filters):
-        log.addFilter(_ProbeFilter())
-    return log
-
-
 def _dump_tasks(*_):
     """kill -USR1 <brain pid>: every asyncio task's stack to the brain log (local patch: find hangs)."""
     for task in asyncio.all_tasks():
@@ -194,7 +171,13 @@ async def serve(host, port, cfg):
     path = socket_path(port)
     # compression=None: frames are JPEG, deflating them only burns CPU on both sides (local patch).
     async with listen(
-        hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger(), compression=None
+        hub.websocket,
+        host,
+        port,
+        max_size=8 << 20,
+        origins=[None],
+        logger=logging.getLogger("freefall.server.ws"),
+        compression=None,
     ):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)

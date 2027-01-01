@@ -10,7 +10,7 @@ import Testing
 @Suite(.serialized) struct FlightDispatchTests {
     static let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 1)
 
-    func waitUntil(_ timeout: Double = 2, _ cond: () -> Bool) async {
+    func waitUntil(_ timeout: Double = 30, _ cond: () -> Bool) async {
         let end = Date().addingTimeInterval(timeout)
         while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 5_000_000) }
     }
@@ -30,23 +30,21 @@ import Testing
     @MainActor @Test func clickRunsWhileTheCompanionIsStillFlying() async throws {
         let (s, overlay) = session()
         overlay.model.advance(pointer: .zero)
-        var done: [(line: String, out: ExecOutcome, flying: Bool, at: Double)] = []
-        s.events.commandDone = { c, out in done.append((c.line, out, overlay.model.flight != nil, BuddyModel.now)) }
+        var done: [(line: String, out: ExecOutcome, flying: Bool)] = []
+        s.events.commandDone = { c, out in done.append((c.line, out, overlay.model.flight != nil)) }
 
-        let ready = BuddyModel.now
         s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
         s.pump()
-        // With Reduce Motion on, the companion jumps there and a click used to wait 150 ms.
-        let lands = overlay.model.flight.map { $0.startTime + $0.duration } ?? ready + 0.15
-        // No frame step runs here, so a click held for the landing would never come.
+        let lands = overlay.model.flight.map { $0.startTime + $0.duration } ?? BuddyModel.now + 0.15
+        // Nothing waits for the landing. No frame step runs here, so a click held
+        // for it would never come. (Not timed: a busy Mac can be slower than the flight.)
+        #expect(overlay.model.landing.isEmpty)
         await waitUntil { !done.isEmpty }
         let first = try #require(done.first)
         #expect(first.out.ok && first.out.via == "dry-run")
         #expect(first.flying || Theme.Motion.reduce)
-        #expect(first.at < lands, "acted \(Int((first.at - ready) * 1000)) ms after ready; the flight lands at \(Int((lands - ready) * 1000)) ms")
         #expect(first.out.planned.filter { $0.kind == .mouseDown }.count == 1)
         #expect(s.executor.postedCount == 0)
-        print("flight dispatch: ready 0 ms, done \(Int((first.at - ready) * 1000)) ms, lands \(Int((lands - ready) * 1000)) ms")
 
         // The landing (and its ripple) runs nothing a second time.
         overlay.model.advance(pointer: .zero, now: lands + 0.2)

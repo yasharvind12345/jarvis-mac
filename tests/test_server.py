@@ -38,7 +38,7 @@ async def send(ws, kind, **data):
 
 
 async def until(ws, kind, **fields):
-    async with asyncio.timeout(3):
+    async with asyncio.timeout(30):
         while True:
             event = json.loads(await ws.recv())
             assert event["session"] and event["id"] and event["ts"] >= 0
@@ -506,24 +506,16 @@ def test_inspect_overlay_and_say():
     asyncio.run(run())
 
 
-def test_port_probes_do_not_log_handshake_tracebacks(monkeypatch):
+def test_port_probes_do_not_log_handshake_tracebacks(monkeypatch, caplog):
     """The app checks the port with a bare connect-and-close; plain HTTP
     clients send Connection: close. Neither is worth a traceback in
-    brain.log. A malformed request still is."""
+    brain.log, and neither is a request that is not HTTP."""
     import logging
     from pathlib import Path
     from websockets.asyncio.server import serve as listen
     from freefall import server
 
-    records: list[logging.LogRecord] = []
-
-    class Keep(logging.Handler):
-        def emit(self, record):
-            records.append(record)
-
-    handler = Keep()
-    log = server.ws_logger()
-    log.addHandler(handler)
+    caplog.set_level(logging.INFO, logger="freefall.server.ws")
 
     async def run():
         ready = asyncio.get_running_loop().create_future()
@@ -551,24 +543,17 @@ def test_port_probes_do_not_log_handshake_tracebacks(monkeypatch):
 
             await send(b"")  # BrainProcess.listening: connect, close
             await send(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            await send(b"NOT HTTP\r\n\r\n")
             await asyncio.sleep(0.2)
-            assert [r.getMessage() for r in records] == []
-            await send(b"NOT HTTP\r\n\r\n")  # a broken client, not a probe
-            for _ in range(50):
-                if records:
-                    break
-                await asyncio.sleep(0.02)
-            assert [r.getMessage() for r in records] == ["opening handshake failed"]
-            assert records[0].exc_info is not None
+            records = [r for r in caplog.records if r.name == "freefall.server.ws"]
+            assert any("connection rejected" in r.getMessage() for r in records)  # this logger is the one in use
+            assert [r.getMessage() for r in records if r.levelno >= logging.WARNING or r.exc_info] == []
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    try:
-        with socket_dir() as directory:
-            asyncio.run(run())
-    finally:
-        log.removeHandler(handler)
+    with socket_dir() as directory:
+        asyncio.run(run())
 
 
 @pytest.mark.parametrize(

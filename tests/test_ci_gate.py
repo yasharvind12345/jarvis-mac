@@ -83,6 +83,8 @@ def test_local_actions_need_no_pin(gate, tmp_path):
 
 
 def test_the_repo_workflows_pass_the_policy(gate):
+    if not (ROOT / ".github" / "workflows").is_dir():
+        pytest.skip("no workflows in this tree (the public repo has none)")
     assert gate.workflows() == []
 
 
@@ -118,6 +120,8 @@ def test_conflict_markers_are_found(gate, tmp_path):
 
 
 def test_the_repo_has_no_conflict_markers(gate):
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (a downloaded copy has no file list to read)")
     assert gate.conflicts() == []
 
 
