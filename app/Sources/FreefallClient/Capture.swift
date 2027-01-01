@@ -72,6 +72,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var gate = FrameGate()
     var seq: UInt32 = 0
     var lastSent: Double = -1
+    /// Wall time of the last frame sent (or of creation). The session clock stops during sleep.
+    var lastFrameWall = Date()
     /// No task running (local patch): send one frame every `idleHeartbeat`
     /// seconds instead of every change, which saves most JPEG encoding. Back
     /// to full rate (and a frame at once) when set false.
@@ -469,6 +471,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         seq &+= 1
         let ts = clock.now()
         lastSent = ts
+        lastFrameWall = Date()
         framesSent += 1
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows))

@@ -244,6 +244,9 @@ class Config:
     # `wait MS` ends once the screen has changed and settled (dispatch.settled_wait);
     # False: always the full MS.
     smart_wait: bool = True
+    # Local test harness only: the control socket's "ask" op starts a task exactly as if the user
+    # typed or said it (aliases, lessons, "Asked from"). Off: MCP clients only start model tasks.
+    harness_user_tasks: bool = False
 
     # Ollama: thinking is off by default so thinking models
     # answer with command lines fast. [ollama] think = true keeps it on for

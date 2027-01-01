@@ -153,7 +153,7 @@ final class AppState: ObservableObject {
             session?.confirmCountdown = Double(countdown)
         }
     }
-    @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
+    @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy && !off } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
@@ -551,8 +551,38 @@ final class AppState: ObservableObject {
 
     private var connectionAttempt = UUID()
 
+    // MARK: - On / off
+
+    /// Menu bar "Turn Off Jarvis": nothing is heard, seen or sent and the brain stops, until it
+    /// is turned back on. Not saved: off is temporary, and a relaunch turns it on again.
+    @Published private(set) var off = false
+
+    func setOff(_ value: Bool) {
+        guard value != off else { return }
+        off = value
+        wake.paused = value
+        if value {
+            stop()
+            if live { endLive(notify: false) }
+            if listening { mic.stop(); listening = false; overlay.model.hearing = false }
+            wake.stop()
+            connectionAttempt = UUID()  // a brain still starting opens no session
+            session?.close()
+            session = nil
+            brain.stopSoon()  // only a brain this app started; never waits on a Keychain prompt
+            status = .off
+            overlay.model.set(state: .idle)
+            overlay.model.visible = false
+        } else {
+            overlay.model.visible = showBuddy
+            connect()
+            wake.startIfAllowed()
+        }
+    }
+
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        guard !off else { status = .off; return }  // every reconnect path ends here
         let attempt = UUID()
         connectionAttempt = attempt
         session?.close()
@@ -745,7 +775,7 @@ final class AppState: ObservableObject {
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        guard !t.isEmpty, !off else { return }
         if let session, status == .connected, disclosureAccepted {
             session.sendText(t, replay: replay)  // also resumes input after a stop
         } else {
@@ -822,7 +852,7 @@ final class AppState: ObservableObject {
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
-        if on == live { return }
+        if on == live || (on && off) { return }
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
@@ -875,7 +905,7 @@ final class AppState: ObservableObject {
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
-        guard !listening, !live else { return }
+        guard !listening, !live, !off else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
@@ -908,11 +938,17 @@ final class AppState: ObservableObject {
         wake.resume()
     }
 
+    /// The brain labels an idle session "Listening" and a stopped one "Paused" (no task left):
+    /// both are free. Paused stays up until the next request, so refusing it dropped every
+    /// "Jarvis, ..." after an Esc-Esc or a failed task, until the app was restarted.
+    static func wakeAccepts(_ state: BuddyState) -> Bool {
+        [.idle, .listening, .paused, .done, .error].contains(state)
+    }
+
     func startWakeWord() {
         wake.allowed = { [weak self] in
             guard let self else { return false }
-            // The brain labels an idle session "Listening": that counts as free.
-            return !self.listening && !self.live && [.idle, .listening, .done, .error].contains(self.overlay.model.state)
+            return !self.listening && !self.live && Self.wakeAccepts(self.overlay.model.state)
         }
         wake.onCommand = { [weak self] text in
             Cues.play(for: .listening)

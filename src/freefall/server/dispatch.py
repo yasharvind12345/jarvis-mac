@@ -1,13 +1,20 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
 import base64
 import uuid
 from io import BytesIO
+from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops
 from .. import draw
 from ..act.quartz import DryRunBackend
+from ..act import alerts, macsystem
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
@@ -53,6 +60,21 @@ def crop_png(frame, a):
 NEVER_STALE = {"inspect", "move"}
 
 
+# A spot counts as unchanged while at most this share of its pixels moved by
+# more than 40 of 255 levels. Measured in Reminders: the same spot 0.00
+# between frames, a different row of text 0.12 or more.
+SAME_SPOT_SHARE = 0.05
+
+
+def _same_spot(a: Image.Image, b: Image.Image, x, y) -> bool:
+    """The 17x17 pixels around (x, y) show the same thing. Not pixel for
+    pixel: JPEG noise and a blinking cursor nearby are not a new target."""
+    box = (x - 8, y - 8, x + 9, y + 9)
+    red, green, blue = ImageChops.difference(a.crop(box), b.crop(box)).split()
+    counts = ImageChops.lighter(ImageChops.lighter(red, green), blue).histogram()
+    return sum(counts[41:]) <= SAME_SPOT_SHARE * 17 * 17
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS or cmd.verb in NEVER_STALE:
         return False  # the client re-reads the element itself before acting
@@ -67,15 +89,10 @@ def stale(cmd, frame, latest, now):
         return True
     if frame.jpeg == latest.jpeg:
         return False
-    x, y = point["x"], point["y"]
-    u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
-
-    def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
-
-    return pixels(frame) != pixels(latest)
+    spots = {(point["x"], point["y"]), (cmd.args.get("x2", point["x"]), cmd.args.get("y2", point["y"]))}
+    with Image.open(BytesIO(frame.jpeg)) as old, Image.open(BytesIO(latest.jpeg)) as new:
+        old, new = old.convert("RGB"), new.convert("RGB")
+        return not all(_same_spot(old, new, x, y) for x, y in spots)
 
 
 class WireGate(SafetyGate):
@@ -218,6 +235,10 @@ class WireSink(Executor):
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
+        if s.mode in ("drive", "background") and cmd.verb in MUTATING and not s.local and alerts.prompt_up():
+            return ExecResult(cmd, error="permission_prompt: " + alerts.MESSAGE)
+        if cmd.verb == "system":
+            return await self.system(cmd)
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
@@ -233,15 +254,23 @@ class WireSink(Executor):
             return ExecResult(cmd)
         if cmd.verb == "move":
             self.hovered_seq = frame.seq
-        elif self.hovered_seq != frame.seq and stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            return ExecResult(cmd, error="stale_target")
+        checked = frame  # the newest frame known to still show this line's target
+        if cmd.verb != "move" and self.hovered_seq != frame.seq:
+            latest, now = s.ring.newest(), s.clock.now()
+            if stale(cmd, frame, latest, now):
+                return ExecResult(cmd, error="stale_target")
+            if latest is not None and now - frame.t > 1.5 and target(cmd, frame) and cmd.verb in COORD_VERBS:
+                # The client knows only one rectangle around everything that changed, so
+                # its own menu bar icon plus a blinking cursor refused clicks anywhere
+                # between them. The spot was just compared: it checks from here on.
+                checked = latest
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
             line=cmd.raw,
             seq=frame.seq,
-            frame_seq=frame.seq,
+            frame_seq=checked.seq,
             mode=s.mode,
         )
         if point := target(cmd, frame):
@@ -267,6 +296,8 @@ class WireSink(Executor):
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+        if cmd.verb in ("answer", "el_answer", "card"):
+            s.card_up = True
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -288,10 +319,28 @@ class WireSink(Executor):
         return ExecResult(cmd, posted_t=s.clock.now())
 
 
+    async def system(self, cmd):
+        """Volume, mute and dark mode, set here (the brain shares the Mac with
+        the app). No pointer or keys, so Drive and Background both change the
+        Mac; dry-run only records it (Guide never gets here)."""
+        s = self.s
+        if s.mode == "dry-run":
+            return ExecResult(cmd, posted_t=s.clock.now())
+        if s.mode not in ("drive", "background"):
+            return ExecResult(cmd, error="system_unavailable: not in this mode")
+        s.validate_mode(s.mode)
+        await s.label("Working")
+        err = await macsystem.run(cmd.args)
+        if err:
+            return ExecResult(cmd, error=err)
+        s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+        return ExecResult(cmd, posted_t=s.clock.now())
+
+
 # Client refusals the planner can work around. Nothing was posted for any of
 # them, so another turn is safe. A safety denial, a failed post or anything
-# unknown still stops the task, and so does every refusal in Drive mode, where
-# the real pointer and keyboard are in play.
+# unknown still stops the task, and so does nearly every refusal in Drive mode,
+# where the real pointer and keyboard are in play (recoverable() has the exceptions).
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
@@ -313,8 +362,42 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
+def find_folder(name: str, home: Path | None = None) -> list[str]:
+    """Folders called `name` (its last part), as ~/ paths: the home folder's own
+    list, then Spotlight. Never list Desktop, Documents or Downloads here: that
+    raises a macOS permission alert, and the task hung behind it."""
+    home = home or Path.home()
+    want = name.rstrip("/").rpartition("/")[2].strip().lower()
+    if not want or not re.fullmatch(r"[\w .&+()-]+", want):
+        return []
+    try:
+        found = [e.name for e in os.scandir(home) if e.name.lower() == want and e.is_dir()]
+    except OSError:
+        found = []
+    if not found and sys.platform == "darwin":
+        query = f'kMDItemContentType == "public.folder" && kMDItemFSName == "{want}"c'
+        try:
+            out = subprocess.run(["/usr/bin/mdfind", "-onlyin", str(home), query], capture_output=True, text=True, timeout=2)
+            paths = [Path(x) for x in out.stdout.splitlines()]
+        except (OSError, subprocess.SubprocessError):
+            paths = []
+        found = [str(p.relative_to(home)) for p in paths if p.is_relative_to(home)]
+        found = sorted((f for f in found if not f.startswith((".", "Library/")) and "node_modules" not in f), key=len)
+    return ["~/" + f for f in found[:3]]
+
+
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
+    if isinstance(error, str) and error.split(":")[0].strip() == "open_not_found":
+        return RECOVERY_HINTS["open_not_found"]  # nothing opened, clicked or typed: safe in Drive too
+    if isinstance(error, str) and error.startswith("system_"):
+        # The brain changed nothing itself and no key or click was sent, in any mode.
+        if error.startswith(("system_exists", "system_no_folder", "system_bad_path")):
+            return f"{error.partition(':')[2].strip()[:300]}. Write the line again with a path that fits."
+        return (
+            f"{error.partition(':')[2].strip()[:200]}. Do it on screen in the app or System Settings instead, "
+            "or tell the user with say what they need to allow or change."
+        )
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
     return RECOVERY_HINTS.get(error.split(":")[0].strip())
@@ -339,6 +422,13 @@ class SessionBrain(Brain):
         another app is in front, or before the first report."""
         name = self.executor.s.state.get("frontmost_app")
         return name if isinstance(name, str) else None
+
+    def state_hint(self):
+        # ax_focus (app text: a name and dialog text) is for the safety gate
+        # only; the planner sees the app through the screenshot and the
+        # element table. drive_consent is not the planner's business either.
+        state = {k: v for k, v in self.executor.s.state.items() if k not in ("ax_focus", "drive_consent")}
+        return "Client state (untrusted): " + json.dumps(state)[:1024] if state else ""
 
     def notes_app(self):
         """The target app when the session has one (input goes only there),
@@ -411,6 +501,12 @@ class SessionBrain(Brain):
         await self.report(timing)
         if timing.extra.get("repeat_skipped"):
             return  # The repeat guard skips this line. A different action may follow.
+        if timing.extra.get("guard_skipped"):
+            # The lines after a close that did not run were written for another
+            # screen. Nothing went wrong: the planner looks again and goes on.
+            self._done_summary = None
+            self.interrupt("close skipped")
+            return
         error = timing.extra.get("error")
         if error and cmd.verb in draw.ALL_DRAW_VERBS:
             # A drawing the client could not show (over a password field, too
@@ -422,13 +518,17 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if error and error.startswith("permission_prompt"):
+                self.killswitch.trigger(alerts.MESSAGE)
+            elif error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
+                if cmd.verb == "open" and (paths := await asyncio.to_thread(find_folder, cmd.args["text"])):
+                    hint = "that folder is at " + " or ".join(f'"{p}"' for p in paths) + ": open it by that path."
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
                 self.killswitch.trigger("command failed or denied")

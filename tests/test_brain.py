@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig, timing_table
@@ -10,6 +12,7 @@ from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
+from brain_host import as_brain_host
 
 DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
 
@@ -423,3 +426,271 @@ def test_scrolling_that_changes_nothing_is_stuck():
     brain, provider, backend, _ = _live("scroll 640 400 0 500\n")
     result = asyncio.run(brain.run("find the pricing table"))
     assert result.status == "stuck" and result.turns == 3
+
+
+@pytest.mark.parametrize("keys, told", [("cmd+shift+3", "screenshot was taken"), ("cmd+c", "on the clipboard")])
+def test_the_done_check_is_told_what_the_screen_cannot_show(monkeypatch, keys, told):
+    as_brain_host(monkeypatch, "macos")
+    brain, *_ = make(f'press {keys}\ndone "ok"\n', dry_run=False, app_response_timeout_s=0.01)
+    asked = []
+    decide = brain._decide
+
+    async def spy(questions, **kw):
+        asked.append((questions[0].name, kw.get("text", "")))
+        return await decide(questions, **kw)
+
+    brain._decide = spy
+    asyncio.run(brain.run("do it"))
+    assert any(name == "step_done" and told in text for name, text in asked)
+
+
+def test_the_same_action_is_not_repeated_until_the_turns_run_out(monkeypatch):
+    """Live: 13 screenshots, because "done" was refused each time."""
+    as_brain_host(monkeypatch, "macos")
+    brain, provider, *_ = make(
+        ['press cmd+shift+3\ndone "taken"\n'] * 10,
+        decider=FakeDecider({"risk": 0, "step_done": 0.08}),
+        dry_run=False,
+        app_response_timeout_s=0.01,
+        max_turns=10,
+    )
+    result = asyncio.run(brain.run("take a screenshot"))
+    assert result.status == "unverified" and result.repeated and len(provider.calls) <= 4
+    assert sum(c.startswith("press cmd+shift+3 (ok") for c in brain.confirmed) == 1
+
+
+def test_vetoes_stop_only_a_run_that_repeats_itself():
+    brain, *_ = make("")
+
+    def veto(*acts):
+        brain._veto_acts = list(acts)
+        return brain._veto_repeats()
+
+    assert not veto("press tab") and not veto("press down") and not veto("press tab")  # different steps: progress
+    assert veto("press tab", "press tab")
+    assert not veto() and not veto() and veto()  # "done" three times with nothing done
+
+
+@pytest.mark.parametrize("task, taken", [("take a screenshot and then open my lab folder", 1), ("take 3 screenshots", 4)])
+def test_one_screenshot_unless_more_are_asked_for(monkeypatch, task, taken):
+    """Live: 12 pictures, turn after turn, with no "done" in between."""
+    as_brain_host(monkeypatch, "macos")
+    turns = [f'press cmd+shift+3\nopen "Lab {i}"\n' for i in range(4)]
+    never_done = FakeDecider({"risk": 0, "step_done": 0.0})
+    brain, provider, backend, _ = make(turns, decider=never_done, dry_run=False, app_response_timeout_s=0.01, max_turns=4)
+    asyncio.run(brain.run(task))
+    assert sum(c.startswith("press cmd+shift+3 (ok") for c in brain.confirmed) == taken
+
+
+def test_the_planner_remembers_everything_it_did_this_task():
+    """Live: with only the last 12 lines, it added the same calendar events over and over."""
+    from freefall.brain.prompt import build_context
+
+    done = []
+    for i in range(6):
+        done += ["press cmd+n (ok)", "wait 1000 (ok)", f'type "Event {i}" (ok)', "wait 800 (ok)", "press return (ok)", "wait 1200 (ok)"]
+    text = build_context(task="t", frame=Frame(b"", 100, 100, 0.0), turn=7, max_turns=25, held="none", confirmed=done, feedback=[])
+    line = next(x for x in text.splitlines() if x.startswith("Confirmed commands"))
+    assert "Event 0" in line and "Event 5" in line and "wait" not in line
+
+
+def test_the_page_to_keep_is_not_closed():
+    from freefall.brain.loop import keeps
+
+    task = "open the wikipedia articles for Mercury, Venus, Earth and Mars in tabs, then close all of them except Earth"
+    assert keeps(task, "Earth - Wikipedia") == "Earth"
+    assert keeps(task, "Mars - Wikipedia") is None
+    assert keeps("close all tabs except the first one", "Your First Page") is None
+    assert keeps("keep notes about Earth", "Earth - Wikipedia") is None  # nothing is closed
+
+
+@pytest.mark.parametrize("title, closed", [("Earth - Wikipedia", 0), ("Mars - Wikipedia", 1)])
+def test_closing_is_one_tab_a_turn_and_never_the_one_to_keep(monkeypatch, title, closed):
+    from freefall.act import alerts
+
+    as_brain_host(monkeypatch, "macos")
+    monkeypatch.setattr(alerts, "front_title", lambda: title)
+    brain, *_ = make('press cmd+w\npress cmd+w\ndone "ok"\n', dry_run=False, app_response_timeout_s=0.01, max_turns=1)
+    asyncio.run(brain.run("close all tabs except Earth"))
+    assert sum(c.startswith("press cmd+w (ok") for c in brain.confirmed) == closed
+
+
+def test_an_event_with_one_return_is_not_saved():
+    from freefall.brain.loop import unsaved_event
+
+    new = ["press cmd+n (ok)", "wait 1000 (ok)", 'type "Review tomorrow at 4pm" (ok)', "press return (ok)", "wait 1200 (ok)"]
+    assert unsaved_event(new) == '"Review tomorrow at 4pm"'
+    assert unsaved_event(new + ["press return (ok)"]) is None
+    assert unsaved_event(new + ["press return (skipped)"]) == '"Review tomorrow at 4pm"'
+    assert unsaved_event(new + ["scroll 700 400 0 -300 (ok)"]) == '"Review tomorrow at 4pm"'  # live: looked for it, then done
+    assert unsaved_event(["press cmd+n (ok)"]) is None and unsaved_event([]) is None
+
+
+def test_done_waits_for_the_event_to_be_saved(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    monkeypatch.setattr(Brain, "frontmost_app", lambda self: "Calendar")
+    brain, *_ = make('done "added"\n', dry_run=False, verify_done=True, app_response_timeout_s=0.01)
+    brain.confirmed = ["press cmd+n (ok)", 'type "Review" (ok)', "press return (ok)"]
+    assert asyncio.run(brain._verify_done("added")) == 0.0
+    assert "press return once more" in brain.feedback[-1]
+
+
+def test_an_event_changed_after_its_return_is_not_called_unsaved():
+    """Live: the event was finished with clicks, and done was refused six times."""
+    from freefall.brain.loop import unsaved_event
+
+    new = ["press cmd+n (ok)", 'type "Sync" (ok)', "press return (ok)"]
+    assert unsaved_event(new + ["wait 800 (ok)"]) == '"Sync"'
+    assert unsaved_event(new + ["click 805 458 (ok)"]) is None
+
+
+@pytest.mark.parametrize("first, waits", [("press cmd+n", 1), ("press cmd+l", 0)])
+def test_typing_waits_for_a_new_window(monkeypatch, first, waits):
+    from freefall.brain import loop
+
+    as_brain_host(monkeypatch, "macos")
+    slept, real = [], asyncio.sleep
+
+    async def sleep(s, *a):
+        slept.append(s)
+        await real(0)
+
+    monkeypatch.setattr(loop.asyncio, "sleep", sleep)
+    monkeypatch.setattr(loop, "NEW_WINDOW_S", 0.4321)
+    brain, *_ = make(f'{first}\ntype "Hello"\ndone "ok"\n', dry_run=False, app_response_timeout_s=0.01, max_turns=1)
+    asyncio.run(brain.run("write hello"))
+    assert slept.count(0.4321) == waits
+
+
+def test_a_whole_run_does_not_end_on_an_unsaved_event(monkeypatch):
+    """Live: the done line itself is confirmed too, and that hid the missing return."""
+    as_brain_host(monkeypatch, "macos")
+    monkeypatch.setattr(Brain, "frontmost_app", lambda self: "Calendar")
+    script = 'press cmd+n\ntype "Sync"\npress return\ndone "added"\n'
+    brain, *_ = make(script, dry_run=False, verify_done=True, app_response_timeout_s=0.01, max_turns=1)
+    result = asyncio.run(brain.run("add an event"))
+    assert result.status != "done"
+    assert any("press return once more" in f for f in brain.feedback)
+
+
+def test_plans_get_the_plan_hint_and_lists_do_not():
+    from freefall.brain.loop import PLAN
+
+    for yes in ("plan a 3 day trip to Tokyo", "please write a study plan", "make me an itinerary for Rome"):
+        assert PLAN.match(yes), yes
+    for no in ("make a packing list for a beach trip", "in my folder make a folder called Trip", "open Planet Earth", "what's my plan"):
+        assert not PLAN.match(no), no
+
+
+def test_only_switching_apps_gets_a_nudge():
+    brain, *_ = make('done "x"\n')
+    for app in ("Notes", "Google Chrome", "Notes"):
+        brain._turn_actions = [f'open "{app}"']
+        brain._after_repeat(None, None)
+    assert "only switched apps for 3 turns" in brain.feedback[-1]
+
+
+@pytest.mark.parametrize(
+    "task, script, escapes",
+    [
+        ("close all tabs except the first one", "click 150 42 right\nwait 5\n", 1),
+        ("right click the first tab", "click 150 42 right\n", 0),
+        ("close all tabs except the first one", "click 150 42 right\nclick 194 269\n", 0),
+    ],
+)
+def test_a_finished_task_closes_the_menu_it_left_open(monkeypatch, task, script, escapes):
+    """Live: Chrome answered nothing until the tab menu Jarvis had left open was closed."""
+    as_brain_host(monkeypatch, "macos")
+    brain, *_ = make(script + 'done "ok"\n', dry_run=False, app_response_timeout_s=0.01, max_turns=1)
+    assert asyncio.run(brain.run(task)).status == "done"
+    assert sum(c.startswith("press escape") for c in brain.confirmed) == escapes
+
+
+def test_finding_facts_to_write_down_gets_the_facts_hint():
+    from freefall.brain.loop import FACTS
+
+    for yes in (
+        "find a pancake recipe and save its ingredients in a note called Pancakes",
+        "find three facts about octopuses on wikipedia and write them in a new TextEdit document",
+    ):
+        assert FACTS.match(yes), yes
+    for no in ("find the current price of bitcoin", "find report.txt and put it in the Archive folder", "make a note called Trip"):
+        assert not FACTS.match(no), no
+
+
+def test_a_sum_said_in_steps_gets_the_brackets_hint():
+    from freefall.brain.loop import SUM_STEPS
+
+    for yes in ("compute 17 plus 25, times 3, minus 6", "add 4 and 6, then divide by 2", "12 minus 2 then multiply that by 5"):
+        assert SUM_STEPS.search(yes), yes
+    for no in ("what is 17 times 23", "compute 5 plus 3 times 2", "set a reminder at 5, call mum", "divide 100 by 4"):
+        assert not SUM_STEPS.search(no), no
+
+
+def test_file_tasks_are_told_to_use_the_direct_commands():
+    from freefall.brain.loop import FILES
+
+    for yes in (
+        "move report.txt from my JarvisLab folder into its Archive folder", "zip my Photos folder", "move notes.txt to Old",
+        "compress the Photos folder into a zip file", "organize my folder: move the .txt files into a Texts folder",
+    ):
+        assert FILES.search(yes), yes
+    for no in ("move this email to the Work folder", "move my note to the Ideas folder", "move the meeting to 3pm", "move the window left"):
+        assert not FILES.search(no), no
+
+
+def test_typing_waits_until_the_new_window_is_there(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from freefall.act import alerts
+    from freefall.brain import loop
+
+    def reads(front, *lists):
+        left = list(lists)
+        monkeypatch.setattr(loop, "NEW_WINDOW_S", 0)
+        monkeypatch.setattr(alerts, "app_windows", lambda: left.pop(0) if len(left) > 1 else left[0])
+        asyncio.run(loop.Brain._new_window(SimpleNamespace(frontmost_app=lambda: front)))
+        return len(lists) - len(left)
+
+    finder, own, new = ("Finder", 1), ("TextEdit", 2), ("TextEdit", 3)
+    # starting up: no window yet, its own, the new one, then nothing changes any more
+    assert reads("TextEdit", [finder], [finder], [own, finder], [new, own, finder], [new, own, finder], [finder]) == 5
+    assert reads("TextEdit", [own], [own], [finder]) == 2  # ready at once
+    assert reads("TextEdit", []) == 0  # unknown: never held up
+    assert reads("Other", [own]) == 0  # never settles: goes on after the last try
+
+
+def test_an_address_waits_for_the_bar_and_the_page(monkeypatch):
+    from freefall.act import alerts
+    from freefall.brain import loop
+
+    as_brain_host(monkeypatch, "macos")
+    titles = ["Old page", "Old page", "wiki.org/Venus", "Venus - Wikipedia", "never read"]
+    monkeypatch.setattr(alerts, "front_title", lambda: titles.pop(0))
+    slept, real = [], asyncio.sleep
+    brain, _, backend, _ = make("press cmd+l\ntype \"wiki.org/Venus\\n\"\n", dry_run=False, max_turns=1, app_response_timeout_s=0.01)
+
+    async def nap(s, *a):
+        slept.append(s)
+        await real(0)
+
+    monkeypatch.setattr(loop.asyncio, "sleep", nap)
+    asyncio.run(brain.run("open the Venus article"))
+    assert loop.ADDRESS_BAR_S in slept  # not typed into the page
+    assert titles == ["never read"]  # waited through the old title and the bare address
+    assert brain._page_from is None
+
+
+def test_moved_files_end_as_done_when_the_planner_goes_on_looking(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    for p, status in ((0.9, "done"), (0.1, "stuck")):
+        brain, *_ = make('open "~/Lab"\n', dry_run=False, max_turns=6, early_done_threshold=None, app_response_timeout_s=0.01)
+        brain._unseen = ["moved on the Mac: ~/a.txt is now in ~/Lab"]
+
+        async def verdict(summary, p=p):
+            return p
+
+        monkeypatch.setattr(brain, "_verify_done", verdict)
+        result = asyncio.run(brain.run("move a.txt into Lab"))
+        assert result.status == status, (result.status, result.error)

@@ -94,11 +94,19 @@ def target(options: list[str]) -> Question:
     )
 
 
-def step_done() -> Question:
+def step_done(read_state: bool = False) -> Question:
+    """`read_state`: the text carries settings read from the computer (volume,
+    dark mode), which a screenshot does not show."""
     return Question(
         name="step_done",
         kind="predicate",
-        instructions=("Looking at the latest screenshot, has the expected effect described in the text happened?"),
+        instructions=(
+            "Has the whole task in the text been done? For volume, mute, dark mode, reminders, files saved, screenshots taken and "
+            "copies to the clipboard go only by what was read from the Mac in the text: the screenshot does not "
+            "show it. Judge everything else from the latest screenshot."
+            if read_state
+            else "Looking at the latest screenshot, has the expected effect described in the text happened?"
+        ),
     )
 
 

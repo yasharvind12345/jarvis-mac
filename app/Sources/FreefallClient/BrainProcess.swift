@@ -184,4 +184,8 @@ public final class BrainProcess {
 
     /// Stop the brain we started (no-op for a brain someone else runs).
     public func stop() { queue.sync { stopNow() } }
+
+    /// Stop without waiting: a start still in flight (a Keychain prompt holds it) finishes first,
+    /// then this stops it. The menu bar's Turn Off must not freeze the app on that prompt.
+    public func stopSoon() { queue.async { [self] in stopNow() } }
 }

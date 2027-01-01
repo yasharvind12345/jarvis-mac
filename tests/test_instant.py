@@ -456,3 +456,58 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
 
     asyncio.run(run())
     assert built == ["openai:gpt-6-luna", "openai:gpt-6-luna"]
+
+
+@pytest.mark.parametrize(
+    "text,line",
+    [
+        ("close this tab", "press cmd+w"),
+        ("Close the tab.", "press cmd+w"),
+        ("open a new tab", "press cmd+t"),
+        ("reopen the last closed tab", "press cmd+shift+t"),
+        ("refresh the page", "press cmd+r"),
+        ("go back", "press cmd+["),
+        ("go forward one page", "press cmd+]"),
+    ],
+)
+def test_one_key_browser_commands_press_once(text, line):
+    got = instant.match(text, platform="macos", front="Google Chrome")
+    assert instant.plan(got, 1280, 800) == [line]
+    # The same keys outdent code or close a document elsewhere; unknown app: the model decides.
+    assert instant.match(text, platform="macos", front="Visual Studio Code") is None
+    assert instant.match(text, platform="macos") is None
+    assert instant.match(text, platform="windows", front="Google Chrome") is None
+
+
+def test_one_key_commands_leave_longer_requests_to_the_model():
+    for text in ("close this tab and open gmail", "go back to the pricing page", "close all tabs", "close the youtube tab"):
+        assert instant.match(text, platform="macos", front="Google Chrome") is None, text
+    assert instant.match("go back", platform="macos", front="Finder").keys == ("cmd", "[")
+    assert instant.match("close this tab", platform="macos", front="Finder") is None
+
+
+def test_the_planner_is_told_the_users_browser(tmp_path):
+    from freefall.config import Config
+    from freefall.server.session import Session
+
+    s = Session(Config(data_dir=str(tmp_path)))
+    try:
+        assert not any("browser is" in h for h in s.brain(planning=True).hints)  # no shortcuts file: nothing to say
+        (tmp_path / instant.SHORTCUTS_FILE).write_text('browser = "Google Chrome"\n')
+        assert any("browser is Google Chrome" in h for h in s.brain(planning=True).hints)
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["take a screenshot", "take a screenshot of my screen", "Take a screenshot of the whole screen.", "screenshot", "grab a screen shot now"],
+)
+def test_a_screenshot_is_one_key_press(text):
+    hit = instant.match(text, platform="macos", front="Notes")
+    assert hit and hit.kind == "press" and hit.keys == ("cmd", "shift", "3")
+
+
+@pytest.mark.parametrize("text", ["take a screenshot and email it to Sam", "take a screenshot of the chart", "delete my last screenshot"])
+def test_a_bigger_screenshot_task_is_planned(text):
+    assert instant.match(text, platform="macos", front="Notes") is None

@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 DB_FILE = "experience.sqlite"
 MAX_LESSONS_PER_APP = 8
+EARNED_MAX = 3.0  # what a lesson the user taught starts with: use alone never lifts another above it
 RECALL = 3
 CORRECTION_WINDOW_S = 120
 REPHRASE_OVERLAP = 0.5
@@ -254,7 +255,7 @@ class Experience:
         dup = self.db.execute("select id from lessons where app=? and lower(text)=lower(?)", (key, text)).fetchone()
         now = time.time()
         if dup:
-            self.db.execute("update lessons set score=score+0.5, updated=? where id=?", (now, dup["id"]))
+            self.db.execute("update lessons set score=max(score, min(score+0.5, ?)), updated=? where id=?", (EARNED_MAX, now, dup["id"]))
             self.db.commit()
             return dup["id"]
         score = {"user": 3.0, "success": 2.0, "correction": 1.5}.get(source, 1.0)
@@ -262,11 +263,11 @@ class Experience:
             "insert into lessons(app, text, source, keywords, score, created, updated, episode) values (?,?,?,?,?,?,?,?)",
             (key, text, source, " ".join(sorted(keywords(about + " " + text))), score, now, now, episode),
         )
-        # Keep each app's list short: the weakest learned lesson goes (never one the user taught).
+        # Keep each app's list short: the weakest learned lesson goes (never the new one, or one the user taught).
         self.db.execute(
             "delete from lessons where id in (select id from lessons where app=? and source!='user'"
-            " order by score desc, updated desc limit -1 offset ?)",
-            (key, MAX_LESSONS_PER_APP),
+            " order by id=? desc, score desc, updated desc limit -1 offset ?)",
+            (key, cur.lastrowid, MAX_LESSONS_PER_APP),
         )
         self.db.commit()
         return cur.lastrowid
@@ -314,7 +315,7 @@ class Experience:
         if undo_win:
             self.db.execute(f"update lessons set wins=max(0, wins-1), score=score-1.5 where id in ({marks})", ids)
         elif outcome == "success":
-            self.db.execute(f"update lessons set uses=uses+1, wins=wins+1, score=score+0.5 where id in ({marks})", ids)
+            self.db.execute(f"update lessons set uses=uses+1, wins=wins+1, score=max(score, min(score+0.5, {EARNED_MAX})) where id in ({marks})", ids)
         elif outcome in ("failure", "corrected", "stopped"):
             self.db.execute(f"update lessons set uses=uses+1, score=score-1 where id in ({marks})", ids)
         # A learned lesson that keeps failing is dropped; what the user taught stays until they say forget.
@@ -457,6 +458,9 @@ def backfill(exp: Experience, runs_dir) -> int:
 
 # Steps that may have sent, submitted or removed something: a failed task with these is never retried.
 SENDS = re.compile(r"type text|press [^→]*(return|enter|delete|backspace)", re.I)
+# A failed run that closed tabs, windows or apps is never retried on its own:
+# the retry closes more of the user's things.
+CLOSES = re.compile(r"press (cmd|ctrl|alt)(\+(shift|alt))?\+(w|q|f4)\b", re.I)
 
 
 # ------------------------------------------------------------- teaching

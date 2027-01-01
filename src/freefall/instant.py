@@ -5,6 +5,9 @@
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
     next tab | previous tab    -> press control+tab | press control+shift+tab
+    close this tab | new tab | reopen the closed tab | go back | go forward | reload the page
+                               -> one key press, on macOS with a browser in front
+                                  (back and forward also in Finder)
     zoom in | zoom out         -> press cmd+= | press cmd+-   (ctrl on Windows and Linux)
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
@@ -64,6 +67,25 @@ _PAGE_SCROLL = re.compile(
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
+# One key press each. A model looking at the next tab after cmd+w closed that one too,
+# and pressed "back" until there was no page left.
+BROWSERS = {"google chrome", "safari", "arc", "microsoft edge", "brave browser", "firefox", "chromium", "vivaldi", "opera"}
+_ONE_KEY = (
+    (re.compile(r"^close\s+(?:this|the|the\s+current|current)\s+tab$|^close\s+tab$"), ("cmd", "w")),
+    (re.compile(r"^(?:open\s+)?(?:a\s+)?(?:new|another)\s+tab$"), ("cmd", "t")),
+    (
+        re.compile(r"^(?:reopen|restore|bring\s+back)\s+(?:the\s+|that\s+|my\s+)?(?:last\s+)?(?:closed\s+)?tab$"),
+        ("cmd", "shift", "t"),
+    ),
+    (re.compile(r"^(?:reload|refresh)(?:\s+(?:this|the))?(?:\s+(?:page|tab|site))?$"), ("cmd", "r")),
+    (re.compile(r"^go\s+back(?:\s+(?:a|one)\s+page)?$"), ("cmd", "[")),
+    (re.compile(r"^go\s+forward(?:\s+(?:a|one)\s+page)?$"), ("cmd", "]")),
+)
+# Once: a done check that looks at the screen never sees it worked (13 pictures in a live run).
+_SCREENSHOT = re.compile(
+    r"^(?:(?:take|grab|capture|get)\s+)?(?:me\s+)?(?:a\s+|another\s+)?(?:screen\s?shot|screen\s?grab)"
+    r"(?:\s+of\s+(?:(?:my|the|this)\s+)?(?:(?:whole|entire|full)\s+)?screen)?(?:\s+(?:now|right\s+now))?$"
+)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(double[\s-]?click|right[\s-]?click|click)(?:\s+(?:here|there|it|that))?$", re.I)
 _REPEAT = re.compile(
@@ -220,11 +242,14 @@ def match(
     now: float | None = None,
     platform: str | None = None,
     shortcuts: dict | None = None,
+    front: str | None = None,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
     `last_scroll` is (time, dx, dy) of the last scroll that ran in this
     session; "again" and "a little more" match only within 15 s of it.
+    `front` is the frontmost app's name: the one-key browser commands need it,
+    since cmd+[ and cmd+w do other things in an editor.
     `platform` (session.create; None: the brain's own OS): zoom uses ctrl off macOS.
     """
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
@@ -238,6 +263,14 @@ def match(
     verb, _, rest = s.partition(" ")
     verb = verb.lower()
     rest = rest.strip()
+
+    app = (front or "").lower()
+    if resolve_platform(platform) == "macos":
+        if _SCREENSHOT.match(low):
+            return Intent("press", keys=("cmd", "shift", "3"))
+        for pattern, keys in _ONE_KEY:
+            if pattern.match(low) and (app in BROWSERS or (app == "finder" and low.startswith("go "))):
+                return Intent("press", keys=keys)
 
     if verb == "type" and rest:
         q = _quoted(rest)

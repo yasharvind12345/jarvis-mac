@@ -16,16 +16,19 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
 
+from ..act import alerts, macsystem
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
+    ELEMENT_VERBS,
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
     MUTATING,
     NORM1000,
+    POINTER,
     Command,
     LineParser,
     Rejected,
@@ -50,6 +53,94 @@ DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
+# Close a tab, window or app. Each press changes the screen, so the repeat
+# guard sees progress: a model that misread "close this tab" pressed cmd+w
+# about 40 times and closed the user's other windows. A task gets this many.
+CLOSE_COMBOS = ({"cmd", "w"}, {"cmd", "shift", "w"}, {"cmd", "option", "w"}, {"cmd", "q"}, {"option", "f4"}, {"control", "w"})
+MAX_CLOSES = 6
+# Key presses (sorted names) that work without a visible sign, and what to tell the done check.
+UNSEEN_KEYS = {
+    "3+cmd+shift": "a screenshot was taken and saved as a file (macOS shows no sign of it)",
+    "3+cmd+control+shift": "a screenshot was copied to the clipboard (macOS shows no sign of it)",
+    "c+cmd": "cmd+c was pressed: what was selected is on the clipboard (macOS shows no sign of it)",
+}
+
+
+KEEP = re.compile(r"\b(?:except|besides|other than|apart from|but(?: not)?|keep)\s+(?:for\s+)?(.+)", re.I)
+KEEP_SKIP = {"first", "last", "this", "that", "these", "those", "tabs", "windows", "open", "current", "page", "article", "with", "about", "keep"}
+
+
+PLAN = re.compile(r"^\W*(?:please\s+|can you\s+|could you\s+)*(?:plan\b|(?:make|write|create|draft)\b.*\b(?:plan|itinerary)\b)", re.I)
+PLAN_HINT = (
+    'Write a plan as lines, not sentences: under each day or section at least four lines, each with a time and one '
+    'concrete thing, like "9:00 AM Meiji Shrine, Harajuku".'
+)
+FACTS = re.compile(
+    r"^\W*(?:please\s+|can you\s+|could you\s+)*(?:find|look up|search|research)\b.*\b(?:and|then)\s+"
+    r"(?:save|write|put|add|make|create|type|list)\b.*\b(?:notes?|documents?|textedit|reminders?|list|table)\b",
+    re.I,
+)
+FACTS_HINT = (
+    "Collect the facts first: when a page or a search summary shows only part of the answer, press Show more, scroll "
+    "or open the best result until you have seen all of it. Before you leave the page write one note line with every "
+    "fact and amount you need. Then open the other app once and type them all."
+)
+SUM_STEPS = re.compile(r"\d\s*(?:,|\band\b|\bthen\b)[\s,]*(?:and\s+|then\s+)*(?:times|multipl\w+|divided?)\b", re.I)
+SUM_HINT = (
+    "Each step of this sum works on the result so far, so put what comes before a times or a divide in brackets: "
+    '"5 plus 3, times 2" is (5+3)*2, never 5+3*2.'
+)
+FILES = re.compile(
+    r"^(?!.*\b(?:e-?mails?|messages?|notes?|events?|bookmarks?|tabs?)\b(?!\.))"
+    r".*(?:\b(?:zip|compress)\b|\bmove\b.*(?:\bfiles?\b|\bfolders?\b|\.[a-z]\w{1,4}\b))", re.I
+)  # the command list alone was not enough: live runs went on cutting and pasting in Finder
+ADDRESS_BAR = ("press cmd+l (ok)", "press cmd+t (ok)")
+FILES_HINT = (
+    'Move files with system move "~/PATH/NAME" "~/FOLDER" and zip with system zip "~/PATH/NAME", never by clicking, '
+    "cut and paste or a menu in Finder. A folder the user names without a place is in the home folder. When you know "
+    "every name, write the lines at once; when you do not, open the folder and read the names first."
+)
+NEW_WINDOW_S = 0.4
+ADDRESS_BAR_S = 0.4
+PAGE_S = 4.0
+ADDRESS = re.compile(r"\S+[./]\S*")  # a page that is still loading has its address as the title
+
+
+def left_menu(confirmed: list[str]) -> bool:
+    """The last thing done was a right click, so its menu is still open."""
+    ran = [c for c in confirmed if c.endswith("(ok)") and not c.startswith(("wait ", "inspect ", "say ", "note ", "done "))]
+    return bool(ran) and ran[-1].startswith("click ") and ran[-1].endswith(" right (ok)")
+
+
+def unsaved_event(confirmed: list[str]) -> str | None:
+    """The new Calendar event that got one return: the first turns the typed line into an
+    event, only the second saves it. A live run wrote done after one, and the event was lost."""
+    ran = [c for c in confirmed if c.endswith("(ok)")]
+    start = max((i for i, c in enumerate(ran) if c.startswith("press cmd+n")), default=None)
+    if start is None:
+        return None
+    acts = [c for c in ran[start + 1 :] if not c.startswith(("wait ", "inspect ", "move ", "scroll ", "say ", "note ", "done "))]
+    # Anything after that return (a click, more typing) closed or changed the event: not this case.
+    if len(acts) == 2 and acts[0].startswith("type ") and acts[1].startswith(("press return", "press enter")):
+        return acts[0].removesuffix(" (ok)")[5:]
+    return None
+
+
+def keeps(task: str, title: str) -> str | None:
+    """The word of "close all of them except Earth" that is in this window's title."""
+    m = KEEP.search(task) if re.search(r"\bclos", task, re.I) else None
+    if not m:
+        return None
+    have = set(re.findall(r"\w+", title.lower()))
+    return next((w for w in re.findall(r"\w{4,}", m.group(1)) if w.lower() in have - KEEP_SKIP), None)
+
+
+SCREENSHOTS = ({"cmd", "shift", "3"}, {"cmd", "control", "shift", "3"})
+MANY_SHOTS = re.compile(r"shots\b|\b(?:pictures|captures|each|every|twice|again|times|both|before and after|another)\b", re.I)
+
+
+def closes_something(cmd: Command) -> bool:
+    return cmd.verb == "press" and set(cmd.args.get("keys") or ()) in CLOSE_COMBOS
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -164,6 +255,7 @@ def same_app(opened: str, front: str) -> bool:
 @dataclass
 class RunResult:
     status: str  # done | asked | unverified | max_turns | timeout | stopped | stuck | error
+    repeated: bool = False  # stopped because it only repeated itself: do not try it again
     summary: str = ""
     turns: int = 0
     commands: int = 0
@@ -275,6 +367,8 @@ class Brain:
         self.hints: list[str] = []
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
+        # Where the user was when they asked (asked_from.py); the done check sees it too.
+        self.asked_from = ""
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
@@ -284,6 +378,14 @@ class Brain:
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        self._made: list[str] = []  # reminders added by `system remind`
+        self._used_system = False  # a `system` line ran: its effect is not on screen
+        self._page_from: str | None = None  # the title in front when an address was typed
+        self._unseen: list[str] = []  # UNSEEN_KEYS pressed: their effect is not on screen either
+        self._veto_acts: list[str] = []  # actions since step_done last said "not done"
+        self._veto_pointed = False  # one of them was a click, drag or scroll
+        self._last_veto: list[str] | None = None  # the same, for the time before that
+        self._idle_vetoes = 0  # "done" refused again with nothing done in between
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
@@ -300,6 +402,12 @@ class Brain:
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        self._closed_turn = -1  # the turn that last closed something
+        self._turn_no = 0
+        self._idle_turns = 0  # turns in a row without an action
+        self._switches = 0  # turns in a row that only opened apps
+        self._shots = 0  # whole-screen screenshots this task
+        self._closes = 0  # close-tab/window/app shortcuts sent this task (MAX_CLOSES)
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -591,6 +699,17 @@ class Brain:
                 self._focus = None
         return {"targets": targets, "held": held}
 
+    async def _close_menu(self) -> None:
+        """A finished task leaves no right-click menu open: Chrome answered nothing while
+        one was. Kept when the user asked for the menu itself."""
+        frame, escape = self.ring.newest(), parse_line("press escape")
+        if self.cfg.dry_run or frame is None or not isinstance(escape, Command) or not left_menu(self.confirmed):
+            return
+        if re.search(r"\bmenu\b|right.?click", self.task, re.I):
+            return
+        now = self.clock.now()
+        await self._dispatch(escape, ActionTiming(0, 0, "press escape  [menu left open]", frame.t, now, now, now, now), frame)
+
     async def _let_go_before_exit(self, why: str) -> None:
         """A run is ending (done, early done, max turns, timeout, an
         interrupt, an error or a cancel) with the mouse button still down.
@@ -696,9 +815,42 @@ class Brain:
             source=cmd.as_written,
         )
 
+    async def _new_page(self) -> None:
+        """After an address was typed, wait until the page is there. The planner looked too
+        early, then waited turn after turn or typed the address again."""
+        before, self._page_from = self._page_from, None
+        end = time.monotonic() + PAGE_S
+        while before and time.monotonic() < end and not self.killswitch.stopped and not self.interrupted.is_set():
+            title = await asyncio.to_thread(alerts.front_title)
+            if title and title != before and not ADDRESS.fullmatch(title):
+                await asyncio.sleep(0.3)  # the text is drawn just after the title
+                return
+            await asyncio.sleep(0.1)
+
+    async def _new_window(self) -> None:
+        """After cmd+n, wait until the front app's windows stop changing. Live: "Hello" came
+        out as "ello". An app that was just started opens a window of its own first, and the
+        new one up to 0.4 s later: the first letters went to the wrong one."""
+        await asyncio.sleep(0.1)
+        seen = await asyncio.to_thread(alerts.app_windows)
+        for _ in range(6):
+            await asyncio.sleep(NEW_WINDOW_S)
+            now, front = await asyncio.to_thread(alerts.app_windows), self.frontmost_app()
+            if not now or (now == seen and (front is None or now[0][0] == front)):
+                return
+            seen = now
+
     async def _dispatch(
         self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None
     ) -> None:
+        if cmd.verb == "type" and not self.cfg.dry_run and self.confirmed and self.confirmed[-1] == "press cmd+n (ok)":
+            await self._new_window()
+        if cmd.verb == "type" and not self.cfg.dry_run and self.confirmed and self.confirmed[-1] in ADDRESS_BAR:
+            if self.confirmed[-1] == "press cmd+l (ok)":
+                # Measured: 2 of 6 addresses typed at once into a page still loading were lost.
+                await asyncio.sleep(ADDRESS_BAR_S)
+            if cmd.args["text"].endswith("\n"):
+                self._page_from = await asyncio.to_thread(alerts.front_title)
         if (self.killswitch.stopped or self.interrupted.is_set()) and not self._releasing:
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -711,6 +863,55 @@ class Brain:
             return
         if "draw_checked" not in timing.extra and self.refuses_draw(cmd, timing, assessment):
             return
+        if closes_something(cmd):
+            if why := await self._close_refusal():
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "not this one"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["guard_skipped"] = True
+                self.confirmed.append(f"{cmd.as_written} (skipped)")
+                self.feedback.append(f"{cmd.as_written} skipped: {why}")
+                self._log("close_skipped", line=cmd.raw)
+                self._finish_timing(timing)
+                return
+            self._closes += 1
+            if self._closes > MAX_CLOSES:
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "close limit"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (denied: {MAX_CLOSES} tabs, windows or apps already closed)")
+                self.feedback.append(
+                    f"{cmd.as_written} refused: this task already closed {MAX_CLOSES} tabs, windows or apps. "
+                    "Close nothing more; say what is left for the user."
+                )
+                self.print(f"  DENIED {cmd.raw}: close limit")
+                self._log("close_limit", line=cmd.raw)
+                self._finish_timing(timing)
+                self._stop_on_refused(cmd, "close limit")
+                return
+        if cmd.verb == "press" and set(cmd.args.get("keys") or ()) in SCREENSHOTS:
+            self._shots += 1
+            if self._shots > (10 if MANY_SHOTS.search(self.task) else 1):
+                # The planner cannot see that the first one worked: a live run took 12 while the
+                # folder it also had to open was already open.
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "screenshot limit"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["repeat_skipped"] = True
+                self.confirmed.append(f"{cmd.as_written} (skipped: the screenshot is already taken and saved)")
+                self.feedback.append("The screenshot is already taken and saved. Go on with the rest, or write done.")
+                self._log("screenshot_limit", line=cmd.raw)
+                self._finish_timing(timing)
+                return
         if cmd.verb in MUTATING and self._repeats(cmd):
             self._not_run(cmd)
             if assessment is not None:
@@ -1016,6 +1217,7 @@ class Brain:
             ):
                 t.feedback_t = request_t
         cursor_px = self._cursor_px(frame)
+        state = [hint] if (hint := self.state_hint()) else []
         a = self.tasks.active()
         parts = dict(
             task=self.task,
@@ -1029,7 +1231,7 @@ class Brain:
             notes=self.tasks.notes(a.id if a else None),
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=self.hints + state,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -1040,7 +1242,7 @@ class Brain:
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints] + state, "app_notes": None}
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -1091,6 +1293,23 @@ class Brain:
                     self._turn_mutated = True
                     if cmd.verb not in draw.DRAW_VERBS:
                         self._touched_apps = True
+                    self._veto_acts.append(cmd.as_written)
+                    if cmd.verb in POINTER | ELEMENT_VERBS:
+                        self._veto_pointed = True
+                    if cmd.verb == "press" and not timing.extra.get("error"):
+                        keys = "+".join(sorted(cmd.args["keys"]))
+                        if keys in UNSEEN_KEYS and UNSEEN_KEYS[keys] not in self._unseen:
+                            self._unseen.append(UNSEEN_KEYS[keys])
+                    if cmd.verb == "system" and not timing.extra.get("error"):
+                        self._used_system = True
+                        if cmd.args["action"] == "remind":
+                            self._made.append(cmd.raw.partition("remind ")[2])
+                        elif cmd.args["action"] in ("folder", "write"):
+                            self._unseen.append(f"{cmd.args['action']} saved on the Mac: {cmd.args['path']}")
+                        elif cmd.args["action"] == "move":
+                            self._unseen.append(f"moved on the Mac: {cmd.args['path']} is now in {cmd.args['to']}")
+                        elif cmd.args["action"] == "zip":
+                            self._unseen.append(f"zipped on the Mac: {cmd.args['path']}.zip is made")
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
@@ -1213,6 +1432,21 @@ class Brain:
         no pointing or inspecting, no done."""
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
+    async def _close_refusal(self) -> str | None:
+        """Why this close should not run, or None. One a turn: the planner has not
+        seen what came to the front after the last one (it closed the tab to keep)."""
+        if self.cfg.dry_run:
+            return None
+        if self._closed_turn == self._turn_no:
+            return "one close per turn. Look at what is in front now, then close it if it should go."
+        title = await asyncio.to_thread(alerts.front_title)
+        if title and (word := keeps(self.task, title)):
+            return f'"{title}" is in front, and the task says to keep {word}. Click another tab first, or write done.'
+        self._closed_turn = self._turn_no
+        if title:
+            self.feedback.append(f'Your last close went to "{title}". Read the title of the tab in front now before closing it.')
+        return None
+
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
         turns ran these same actions and this turn is starting a third copy."""
@@ -1228,11 +1462,25 @@ class Brain:
         the same scroll down a page, that keeps changing the screen is making
         progress, not stuck."""
         acts = self._turn_actions
+        self._idle_turns = 0 if acts else self._idle_turns + 1
+        if self._idle_turns and self._idle_turns % 3 == 0:  # a live run waited 20 turns for text that never came
+            self.feedback.append(
+                f"You have only waited or looked for {self._idle_turns} turns. Waiting longer will not change the "
+                "screen: act in a different way, or write done or say what is wrong."
+            )
         if not acts:
             return False  # a turn without actions (say, wait) neither repeats nor resets
+        self._switches = self._switches + 1 if all(a.startswith("open ") for a in acts) else 0
+        if self._switches and self._switches % 3 == 0:  # a live run went Chrome, Notes, Chrome, Notes for 30 s
+            self.feedback.append(
+                f"You have only switched apps for {self._switches} turns. You keep what you read only as a note: write "
+                "a note line with the facts you see now, or type what you already know where it belongs."
+            )
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        if all(a.startswith(("open ", "system ", "press cmd+s")) for a in acts):
+            moved = False  # opening or saving the same thing again is never progress
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -1296,6 +1544,7 @@ class Brain:
 
     async def _settle(self) -> None:
         """Wait (bounded) until the screen shows a reaction to our last action."""
+        await self._new_page()
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
             await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
 
@@ -1310,9 +1559,40 @@ class Brain:
         state = table.state_text() if table and table.frame_seq >= frame.seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
+    async def _system_state(self) -> str:
+        """Volume, mute and dark mode read from the Mac after a `system` line:
+        judged from the screenshot alone, "volume 30" never looks done."""
+        if self.cfg.dry_run:
+            return ""
+        parts = [await macsystem.state()] if self._used_system else []
+        if self._made:
+            parts.append(f"reminders added and confirmed by the Reminders app: {'; '.join(self._made)}")
+        parts = [p for p in parts + self._unseen if p]
+        return "\nRead from the Mac just now (not from the screenshot): " + "; ".join(parts) if parts else ""
+
+    def _veto_repeats(self) -> bool:
+        """After step_done said "not done": True when the same keys, text or `open` as
+        before the last "not done" ran again (the same click on a screen that changes
+        may be a wizard's Next: _after_repeat judges those), or "done" came a third time with no action. The
+        check cannot see the effect then, and more turns only repeat it: a live run
+        took 13 screenshots (their thumbnail moved the screen, so the repeat guard
+        saw progress)."""
+        acts, self._veto_acts = sorted(set(self._veto_acts)), []
+        self._idle_vetoes = 0 if acts else self._idle_vetoes + 1
+        again = bool(acts) and acts == self._last_veto and not self._veto_pointed
+        self._veto_pointed = False
+        if acts:
+            self._last_veto = acts
+        return again or self._idle_vetoes >= 3
+
     def frontmost_app(self) -> str | None:
         """The frontmost app's name, when the client reports it (None: unknown)."""
         return None
+
+    def state_hint(self) -> str:
+        """The client's state line for this turn, read again each turn: a copy
+        from the start of the task kept naming the app the user had left."""
+        return ""
 
     def notes_app(self) -> str | None:
         """The app whose notes this turn may see (None: no notes)."""
@@ -1323,12 +1603,22 @@ class Brain:
         Unknown (no report, dry run) is None: step_done still judges the frame.
         Only where `open` activates the app (Drive). Background opens it
         without bringing it forward, so another app in front is normal there."""
-        if self._opened is None or self.cfg.dry_run or self.cfg.background:
+        if self._opened is None or self._opened.startswith(("~", "/")) or self.cfg.dry_run or self.cfg.background:
             return None
         front = self.frontmost_app()
         if not front or same_app(self._opened, front):
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
+
+    def _asked_note(self) -> str:
+        """The "Asked from" line for the done check: work handed to another app
+        must carry what the user meant (the link, not a bare "this")."""
+        if not self.asked_from:
+            return ""
+        return (
+            f"\n{self.asked_from}\nIf the task hands work to another app or assistant, it is done only when what "
+            "was typed there names that exact link or item."
+        )
 
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
@@ -1340,6 +1630,7 @@ class Brain:
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
+            + self._asked_note()
             + await self._app_state(frame),
             images=[frame],
         )
@@ -1350,7 +1641,10 @@ class Brain:
 
     async def _verify_done(self, summary: str) -> float | None:
         await self._settle()  # the done turn may have acted: judge the frame that shows it
-        if why := self._app_check():
+        why = self._app_check()
+        if not why and not self.cfg.dry_run and self.frontmost_app() == "Calendar" and (event := unsaved_event(self.confirmed)):
+            why = f"the event {event} is not saved yet: press return once more"
+        if why:
             self.print(f"done refused: {why}")
             self._log("done_check", ok=False, reason=why)
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
@@ -1358,9 +1652,13 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
+        system = await self._system_state()
         answers = await self._decide(
-            [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            [dq.step_done(read_state=bool(system))],
+            text=f"Task: {self.task}\nExpected effect: {summary}"
+            + self._asked_note()
+            + system
+            + await self._app_state(frame),
             images=[frame],
             # Local patch: a model checks the screenshot, unless the task only drew on
             # Jarvis's overlay, which the screenshots leave out (it would never look done).
@@ -1401,6 +1699,20 @@ class Brain:
             await self.ground_target(self.transcript[-1], first)
         else:
             await self.ground_target(task, first)
+        if re.search(r"screen ?shot|screen ?grab", task, re.I) and resolve_platform(self.cfg.platform) == "macos":
+            folder = await asyncio.to_thread(macsystem.screenshot_folder)
+            self.hints.append(
+                f"press cmd+shift+3 saves a picture of the whole screen in {folder}. Press it once per picture asked "
+                "for: nothing on screen shows that it worked."
+            )
+        if PLAN.match(task):
+            self.hints.append(PLAN_HINT)
+        if FACTS.match(task):
+            self.hints.append(FACTS_HINT)
+        if SUM_STEPS.search(task):
+            self.hints.append(SUM_HINT)
+        if FILES.search(task) and self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos":
+            self.hints.append(FILES_HINT)
         result = RunResult("max_turns")
         turn = 0
         while turn < self.cfg.max_turns:
@@ -1440,6 +1752,7 @@ class Brain:
 
                 await settled_wait(self.ring, 700, self.clock.now, settle_s=0.25)
             turn += 1
+            self._turn_no = turn
             early = None
             if (
                 self._turn_mutated
@@ -1520,6 +1833,10 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
+                    if not self.cfg.dry_run and self._veto_repeats():
+                        result.status, result.summary, result.repeated = "unverified", summary, True
+                        result.error = f"I did that and could not see that it worked, so I stopped instead of repeating it (p={p:.2f})"
+                        break
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
@@ -1541,12 +1858,19 @@ class Brain:
             await self._settle()
             if self._after_repeat(changes0, result):
                 break
+        if result.status in ("stuck", "max_turns") and self._unseen and not self.cfg.dry_run:
+            # The files were moved, but the planner could not see that and went on looking.
+            p = await self._verify_done("everything the task asks for is complete")
+            if p is not None and p >= self.cfg.done_threshold:
+                result.status, result.summary, result.error, result.verified_p = "done", "Done: " + "; ".join(self._unseen), None, p
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.
         for w in self._watchers:
             w.cancel()
         await asyncio.gather(*self._watchers, return_exceptions=True)
         self._watchers = []
+        if result.status == "done":
+            await self._close_menu()
         await self._let_go_before_exit(f"run ended: {result.status}")
         released = self.executor.release_all()
         if released:

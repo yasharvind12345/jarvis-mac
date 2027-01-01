@@ -67,3 +67,15 @@ def test_answers_rejects_malformed_rows_with_value_error(rows):
 def test_answers_keeps_a_valid_answer():
     (answer,) = answers([Q], [{"name": "done", "type": "predicate", "probability": 0.25}], "fixture", 0.0)
     assert answer.probability == 0.25
+
+
+def test_one_garbled_reply_is_asked_again():
+    """Live: one garbled reply ended a finished file move as "unverified"."""
+    good = '{"answers": [{"name": "done", "type": "predicate", "probability": 0.9}]}'
+
+    class Garbled(Reply):
+        async def stream(self, messages, *, images=(), max_tokens=0):
+            yield self.raw.pop(0)
+
+    (answer,) = asyncio.run(StructuredDecider(Garbled(["The task looks done.", good, "unused"])).decide([Q]))
+    assert answer.probability == 0.9

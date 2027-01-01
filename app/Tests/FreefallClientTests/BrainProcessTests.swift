@@ -236,3 +236,15 @@ import Testing
         #expect(KeychainStore.keys(for: ["A", "B", "C"], read: read) == ["A": "x"])
     }
 }
+
+/// Turn Off Jarvis while a brain start waits on the Keychain prompt: the app must not freeze.
+@Test func stopSoonDoesNotWaitForAStartInFlight() {
+    let b = BrainProcess()
+    let held = DispatchSemaphore(value: 0)
+    b.queue.async { held.wait() }  // a start blocked on a Keychain prompt
+    let t0 = Date()
+    b.stopSoon()
+    #expect(Date().timeIntervalSince(t0) < 0.5)
+    held.signal()
+    b.queue.sync {}  // the stop ran after the start
+}

@@ -356,3 +356,68 @@ def test_open_with_no_such_app_hands_the_request_to_the_planner(monkeypatch):
 
     asyncio.run(run())
     assert len(seen) == 1 and "open YouTube" in seen[0][1]
+
+
+def test_the_harness_ask_op_starts_a_user_task_only_when_switched_on(monkeypatch):
+    """Local test harness: "ask" behaves like typed text; off by default for every MCP client."""
+    as_brain_host(monkeypatch, "macos")
+    planner(monkeypatch, [['done "ok"']], [])
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            with pytest.raises(ValueError, match="unknown operation"):
+                await s.call("ask", text="first")
+            s.cfg.harness_user_tasks = True
+            started = await s.call("ask", text="first")
+            assert started["origin"] == "user"
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done", title="first")
+
+    asyncio.run(run())
+
+
+def test_each_turn_names_the_app_in_front_now(monkeypatch):
+    """The client state line was copied once, so after `open "Reminders"` the
+    planner was still told Finder was in front, and opened it again."""
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [['open "Reminders"'], ['done "opened"']], seen)
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "client.state", frontmost_app="Finder", held=[], drive_consent=True)
+            await send(ws, "input.text.append", text="show me my reminders please and tidy up")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await send(ws, "client.state", frontmost_app="Reminders", held=[], drive_consent=True)
+            await ack(ws, c)
+            await until(ws, "computer.commands")
+
+    asyncio.run(run())
+    assert '"frontmost_app": "Finder"' in seen[0][1]
+    assert '"frontmost_app": "Reminders"' in seen[1][1] and "Finder" not in seen[1][1]
+
+
+def test_an_old_answer_card_is_taken_down_once():
+    """Live: "7 files" from an hour before was read as what the folder holds now."""
+    from types import SimpleNamespace
+
+    from freefall.server.session import Session
+
+    sent = []
+
+    async def request(cmd_id, kind, timeout, cmds):
+        sent.append((cmds[0]["cmd_id"] == cmd_id, cmds[0]["line"], cmds[0]["mode"]))
+
+    async def wait_for(newer, timeout):
+        assert newer(SimpleNamespace(t=5.1)) and not newer(SimpleNamespace(t=5.0))
+
+    ring = SimpleNamespace(newest=lambda: SimpleNamespace(seq=3), wait_for=wait_for)
+    s = SimpleNamespace(card_up=True, mode="guide", serial=0, ring=ring, request=request, clock=SimpleNamespace(now=lambda: 5.0))
+    asyncio.run(Session.clear_card(s))
+    assert not sent and s.card_up  # Guide goes on from what it drew
+    s.mode = "drive"
+    asyncio.run(Session.clear_card(s))
+    asyncio.run(Session.clear_card(s))
+    assert sent == [(True, "clear", "drive")] and not s.card_up

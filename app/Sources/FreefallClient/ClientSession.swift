@@ -371,6 +371,16 @@ public final class ClientSession {
         ]
     }
 
+    /// A stream can end quietly with no wake notice (lid closed overnight), and every task then
+    /// fails "waiting for a fresh frame". Before a request, restart one that has sent nothing for
+    /// a while; a still screen sends nothing too, and then the restart only costs one new frame.
+    @discardableResult
+    func refreshQuietCapture(now: Date = Date()) -> Bool {
+        guard config.captureEnabled, let c = capturer, now.timeIntervalSince(c.lastFrameWall) > 10 else { return false }
+        restartCapture(after: 0)
+        return true
+    }
+
     func restartCapture(after delay: Double) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.stopped, self.connection.isOpen, self.config.captureEnabled else { return }
@@ -424,6 +434,7 @@ public final class ClientSession {
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     public func sendText(_ text: String, replay: Bool = false) {
+        refreshQuietCapture()
         resumeInput()
         lastInputAt = clock.now()
         let wasIdle = capturer?.idle == true
@@ -453,6 +464,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        refreshQuietCapture()
         lastInputAt = clock.now()
         capturer?.idle = false
         let p = Displays.pointer

@@ -124,14 +124,19 @@ class StructuredDecider:
             ],
         }
         messages = [Message("system", _PROMPT), Message("user", json.dumps(payload))]
-        chunks = [
-            chunk
-            async for chunk in self.provider.stream(messages, images=images, max_tokens=max(800, 128 * len(questions)))
-        ]
-        raw = "".join(chunks).strip()
-        if raw.startswith("```") and raw.endswith("```"):
-            raw = raw[3:-3].removeprefix("json").strip()
-        return answers(questions, _rows(raw), self.name, start)
+        for last in (False, True):
+            chunks = [
+                chunk
+                async for chunk in self.provider.stream(messages, images=images, max_tokens=max(800, 128 * len(questions)))
+            ]
+            raw = "".join(chunks).strip()
+            if raw.startswith("```") and raw.endswith("```"):
+                raw = raw[3:-3].removeprefix("json").strip()
+            try:
+                return answers(questions, _rows(raw), self.name, start)
+            except ValueError:  # live: one garbled reply ended a finished task as "unverified", so ask once more
+                if last:
+                    raise
 
 
 def create(spec_rest, config):

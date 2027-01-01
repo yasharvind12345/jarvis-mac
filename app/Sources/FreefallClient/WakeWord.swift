@@ -133,11 +133,14 @@ public final class WakeWord {
     /// No words are logged: only what happened (`log stream --predicate 'subsystem == "ai.freefall.app"'`).
     static let log = Logger(subsystem: "ai.freefall.app", category: "wake")
 
+    /// Jarvis turned off from the menu bar: no resume, restart or start opens the mic.
+    public var paused = false
+
     public static var enabled: Bool { UserDefaults.standard.object(forKey: "wakeWord") as? Bool ?? true }
 
     /// Asks for Speech Recognition once (macOS shows its own prompt), then starts.
     public func startIfAllowed() {
-        guard Self.enabled, !running else { return }
+        guard Self.enabled, !running, !paused else { return }
         SFSpeechRecognizer.requestAuthorization { status in
             Self.log.info("speech authorization \(status.rawValue, privacy: .public)")
             DispatchQueue.main.async { if status == .authorized { self.start() } }

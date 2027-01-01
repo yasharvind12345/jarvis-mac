@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 from . import draw
+from .act import macsystem
 from .act.keys import MODIFIERS, normalize_key, parse_combo
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
@@ -64,6 +65,7 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "system",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -84,7 +86,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", "system"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Rectangles of the screenshot: X Y W H.
 RECT_VERBS = {"inspect", "highlight", "copy"}
@@ -358,6 +360,8 @@ def parse_line(
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
+    if re.fullmatch(r"(?:(?:cmd|command|ctrl|control|alt|option|shift|win)\+)+[A-Za-z0-9_\[\],./;'=-]+", s, re.I):
+        s = f"press {s}"  # the lines after a lost "cmd+n" typed into whatever was open
     m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
     if not m:
         return None
@@ -423,6 +427,8 @@ def parse_line(
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
         if verb == "open" and not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
             return bad(f"open needs an app or folder name (1-{MAX_OPEN_CHARS} printable chars)")
+        if verb == "open" and not quoted and (": " in text or len(text.split()) > 8):
+            return None  # "open the Wikipedia pages: I'll use new tabs" is prose, not a name
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -513,6 +519,13 @@ def parse_line(
                 return Command("release", {"key": "all"}, raw, index)
             return bad(f"unknown key {tokens[0]!r}")
         return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
+
+    if verb == "system":
+        args = macsystem.parse(tokens) or macsystem.parse_remind(rest) or macsystem.parse_file(rest)
+        if args is None:
+            # "System Settings is open" is prose, not a command.
+            return None if not tokens or verb_word[0].isupper() else bad(macsystem.USAGE)
+        return Command("system", args, raw, index)
 
     if verb == "wait":
         v = _nums(tokens, 1)

@@ -21,8 +21,12 @@ struct PopoverView: View {
             if let offer = state.modelOffer {
                 modelOffer(offer).padding(.horizontal, 14).padding(.bottom, 10)
             }
-            askField.padding(.horizontal, 14)
-            talkHint.padding(.horizontal, 14).padding(.top, 6)
+            if state.off {
+                offNote.padding(.horizontal, 14).padding(.bottom, 4)
+            } else {
+                askField.padding(.horizontal, 14)
+                talkHint.padding(.horizontal, 14).padding(.top, 6)
+            }
             if let note = state.talkMovedNote ?? state.shortcutNote {
                 shortcutNotice(note, dismissable: state.talkMovedNote != nil).padding(.horizontal, 14).padding(.top, 6)
             }
@@ -49,7 +53,7 @@ struct PopoverView: View {
 
     var statusText: (String, Color) {
         switch state.status {
-        case .off: return ("Not connected", P.ink3)
+        case .off: return (state.off ? "Off" : "Not connected", P.ink3)
         case .connecting: return ("Connecting", P.hold)
         case .unreachable: return ("Not reachable", P.cutaway)
         case .connected:
@@ -119,6 +123,10 @@ struct PopoverView: View {
                 Text(statusText.0).font(T.caption).foregroundStyle(P.ink2)
             }
             .accessibilityElement(children: .combine)
+            Toggle("Jarvis on", isOn: Binding(get: { !state.off }, set: { state.setOff(!$0) }))
+                .toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                .help(state.off ? "Turn Jarvis on" : "Turn Jarvis off for now")
+                .accessibilityLabel("Jarvis on")
             Button(action: openSettings) {
                 Image(systemName: "gearshape").font(.system(size: 13)).foregroundStyle(P.ink2).frame(width: 24, height: 24)
             }
@@ -157,6 +165,18 @@ struct PopoverView: View {
 
     /// The talk shortcut, in words, right under the field (users asked for a
     /// shortcut that already existed), plus the instant commands.
+    /// Shown instead of the ask field while Jarvis is turned off.
+    var offNote: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "power").font(.system(size: 11)).foregroundStyle(P.ink3)
+            Text("Jarvis is off: not listening, watching your screen or sending anything.")
+                .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Turn On") { state.setOff(false) }.buttonStyle(LinkButton())
+        }
+        .accessibilityElement(children: .combine)
+    }
+
     var talkHint: some View {
         HStack(spacing: 6) {
             Text("Hold").font(T.caption).foregroundStyle(P.ink2)

@@ -180,3 +180,21 @@ def test_short_phrases_are_not_lessons_and_sends_block_retry():
     assert teach_intent("never mind") is None and teach_intent("remember this") is None
     assert SENDS.search('open "WhatsApp" → press cmd+return') and SENDS.search("click → press delete")
     assert not SENDS.search('open "Finder" → right-click → press cmd+i')
+
+
+def test_success_alone_never_lifts_a_lesson_above_what_the_user_taught(tmp_path):
+    exp = Experience(tmp_path / "x.sqlite")
+    popular = exp.add_lesson("Confirm the Finder window is in front.", app="Finder", source="success", about="open folder")
+    exp.add_lesson("Sort my folders by date.", app="Finder", source="user", about="open folder")
+    for _ in range(100):
+        exp._credit([popular], "success")
+    assert exp.lessons("Finder")[0].score == 3 and exp.relevant("Finder", "sort my folders by date")[0].source == "user"
+
+
+def test_a_new_correction_is_kept_when_the_list_is_full(tmp_path):
+    exp = Experience(tmp_path / "x.sqlite")
+    for i in range(MAX_LESSONS_PER_APP):
+        exp.add_lesson(f"Tip number {i}.", app="Finder", source="success")
+    new = exp.add_lesson("Use the other folder.", app="Finder", source="correction")
+    kept = [lesson.id for lesson in exp.lessons("Finder")]
+    assert new in kept and len(kept) == MAX_LESSONS_PER_APP

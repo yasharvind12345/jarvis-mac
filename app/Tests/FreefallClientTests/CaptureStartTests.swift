@@ -60,3 +60,21 @@ import FreefallCore
         #expect(session.capturing && errors.isEmpty)
     }
 }
+
+/// No real capture: the session is never connected, so a requested restart does nothing.
+@MainActor
+@Suite struct QuietCaptureTests {
+    @Test func restartsOnlyAStreamThatHasBeenQuiet() {
+        let session = ClientSession(config: SessionConfig())
+        #expect(!session.refreshQuietCapture())  // no capturer yet
+        let c = ScreenCapturer(options: CaptureOptions(), clock: session.clock) { _ in }
+        session.capturer = c
+        #expect(!session.refreshQuietCapture())  // just started
+        #expect(session.refreshQuietCapture(now: c.lastFrameWall.addingTimeInterval(11)))  // quiet since: overnight sleep
+        var off = SessionConfig()
+        off.captureEnabled = false
+        let blank = ClientSession(config: off)
+        blank.capturer = c
+        #expect(!blank.refreshQuietCapture(now: c.lastFrameWall.addingTimeInterval(3600)))
+    }
+}

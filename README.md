@@ -26,7 +26,7 @@ Built on [Freefall](https://github.com/walidboulanouar/freefall) by Walid Boulan
 - **It's cheap.** Claude Haiku 5.5 by default. The median of 72 real tasks cost **$0.0009**, so about 1,000 tasks for a dollar.
 - **It's quick where it can be.** "Open Calculator" runs in 0.3 s with no model call at all. Multi-step tasks take 5 to 15 seconds.
 - **Hands-free.** Say "Jarvis, ..." and the wake word is heard by Apple's on-device speech. Nothing leaves your Mac until you say the name.
-- **You stay in charge.** Press Esc twice to stop it mid-task. It never retries anything that typed text or pressed Return or Delete, so nothing gets sent twice.
+- **You stay in charge.** Press Esc twice to stop it mid-task. It never retries anything that typed text or pressed Return or Delete, so nothing gets sent twice. It never answers a macOS permission prompt for you, and **Turn Off Jarvis** in the menu bar stops it listening and looking until you turn it back on.
 
 ## Quick start
 
@@ -54,6 +54,8 @@ Talk with **Control+Space** (change it in Settings), or just say **"Jarvis, ..."
 |---|---|
 | "Open YouTube and search for lo-fi" | Opens the site and runs the search |
 | "In Finder, go to Downloads and show info for the first file" | Multi-step, across menus |
+| "Jarvis, use Claude to install this" (on a web page) | Passes on the exact page you were looking at |
+| "Zip the Photos folder in my Trip folder" | Done on disk directly, no clicking through Finder |
 | "Again" | Repeats the last scroll, or the last task |
 | "Remember that I use Chrome for work" | Saves a lesson it will always use |
 | "Never send a message without showing me first" | Same, as a rule |
@@ -120,6 +122,8 @@ All on a MacBook with Claude Haiku 5.5. Each result was checked against the real
 | "Open Calculator and work out 125 × 8 ÷ 4" | 4–6 s | 250 |
 | "Open YouTube in Chrome and search for MKBHD" | 11 s | results page (25 s before the speed work) |
 | Finder: Downloads, first file, Get Info | 10–13 s | 3 of 3 correct |
+
+**[100 everyday tasks](scripts/JARVIS_100_TASKS.md)**, from "mute my mac" to multi-app jobs, checked by what is really on the Mac afterwards. The last four full runs passed 98, 96, 97 and 99 of 100. Typical times: 1.4 s for easy tasks, 7 s for medium, 9 s for complex and 12 s for long ones. The model varies, so expect an occasional miss.
 
 Cost per task, 72 real tasks: median **$0.0009**, 90% under **$0.0023**.
 

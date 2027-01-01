@@ -152,3 +152,19 @@ def _ignore_the_users_experience(monkeypatch: pytest.MonkeyPatch, tmp_path_facto
 def _ignore_the_users_profile(monkeypatch: pytest.MonkeyPatch):
     """Planning reads data_dir/profile.md (the real ~/.freefall in tests): never the user's own."""
     monkeypatch.setattr("freefall.server.session.PROFILE_FILE", "profile.under-test.md")
+
+
+@pytest.fixture(autouse=True)
+def _ignore_the_users_screen(monkeypatch: pytest.MonkeyPatch):
+    """User tasks read the front window (asked_from.py): never the real one in tests."""
+    monkeypatch.setattr("freefall.asked_from._read", lambda app: ("", "", ""))
+
+
+@pytest.fixture(autouse=True)
+def no_real_permission_prompt(monkeypatch):
+    """A macOS prompt on the developer's screen must not change a test."""
+    from freefall.act import alerts
+
+    monkeypatch.setattr(alerts, "prompt_up", lambda: False)
+    monkeypatch.setattr(alerts, "front_title", lambda: "")
+    monkeypatch.setattr(alerts, "app_windows", lambda: [])
